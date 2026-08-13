@@ -164,6 +164,10 @@ class RTCSession extends EventManager implements Owner {
   Timer? _preGatherTimeout;
   RTCSessionDescription? _preGatheredAnswerSdp;
 
+  // 183 Session Progress support (answer with 183 instead of 180)
+  bool _useSessionProgress = false;
+  MediaStream? _earlyMediaStream;
+
   Future<void> dtmfFuture = (Completer<void>()..complete()).future;
 
   @override
@@ -250,6 +254,14 @@ class RTCSession extends EventManager implements Owner {
 
   Map<String, dynamic> isOnHold() {
     return <String, dynamic>{'local': _localHold, 'remote': _remoteHold};
+  }
+
+  /// Enable 183 Session Progress with optional early media stream
+  /// Must be called before the call is answered (during ringing state)
+  void enableSessionProgress([MediaStream? earlyMediaStream]) {
+    _useSessionProgress = true;
+    _earlyMediaStream = earlyMediaStream;
+    logger.d('enableSessionProgress() - will send 183 instead of 180');
   }
 
   void connect(dynamic target,
@@ -377,8 +389,8 @@ class RTCSession extends EventManager implements Owner {
         pcConfig, mediaConstraints, rtcOfferConstraints, mediaStream);
   }
 
-  void init_incoming(IncomingRequest request,
-      [Function(RTCSession)? initCallback]) {
+  Future<void> init_incoming(IncomingRequest request,
+      [Function(RTCSession)? initCallback]) async {
     logger.d('init_incoming()');
 
     int? expires;
@@ -467,12 +479,70 @@ class RTCSession extends EventManager implements Owner {
       return;
     }
 
-    // Reply 180.
-    request.reply(180, null, <dynamic>['Contact: $_contact']);
+    // Reply 180 or 183 based on configuration
+    if (_useSessionProgress) {
+      await _send183SessionProgress(request);
+    } else {
+      // Default behavior: Reply 180 Ringing
+      request.reply(180, null, <dynamic>['Contact: $_contact']);
+    }
 
     // Fire 'progress' event.
     // TODO(cloudwebrtc): Document that 'response' field in 'progress' event is null for incoming calls.
     _progress(Originator.local, null);
+  }
+
+  /**
+   * Send 183 Session Progress with early media
+   *
+   * Creates a peer connection with early media stream, generates SDP,
+   * and sends 183 response with SDP to enable early media (custom ringback).
+   */
+  Future<void> _send183SessionProgress(IncomingRequest request) async {
+    logger.d('Sending 183 Session Progress with early media');
+
+    try {
+      // If no early media stream provided, send 183 without SDP
+      if (_earlyMediaStream == null) {
+        logger.w('No early media stream provided, sending 183 without SDP');
+        request.reply(183, null, <dynamic>['Contact: $_contact']);
+        return;
+      }
+
+      // Create temporary peer connection for early media
+      final pcConfig = <String, dynamic>{'iceServers': <dynamic>[]};
+      final rtcConstraints = <String, dynamic>{};
+
+      _preGatherConnection = await createPeerConnection(pcConfig, rtcConstraints);
+
+      // Add early media stream tracks to peer connection
+      for (var track in _earlyMediaStream!.getTracks()) {
+        await _preGatherConnection!.addTrack(track, _earlyMediaStream!);
+      }
+
+      // Set remote description from INVITE SDP
+      final String? remoteSDP = _sdpOfferToWebRTC(_request!.body);
+      final RTCSessionDescription offer = RTCSessionDescription(remoteSDP, 'offer');
+      await _preGatherConnection!.setRemoteDescription(offer);
+
+      // Create answer SDP with early media
+      final answer = await _preGatherConnection!.createAnswer(<String, dynamic>{});
+      await _preGatherConnection!.setLocalDescription(answer);
+
+      // Send 183 with SDP (use answer.sdp directly, already in correct format)
+      final List<dynamic> extraHeaders = <dynamic>[
+        'Contact: $_contact',
+        'Content-Type: application/sdp'
+      ];
+
+      request.reply(183, null, extraHeaders, answer.sdp!);
+      logger.i('183 Session Progress sent with early media SDP');
+
+    } catch (e) {
+      logger.e('Failed to send 183 with early media: $e');
+      // Fallback: send 183 without SDP
+      request.reply(183, null, <dynamic>['Contact: $_contact']);
+    }
   }
 
   /**

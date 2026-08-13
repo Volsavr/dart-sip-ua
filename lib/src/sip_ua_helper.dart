@@ -587,6 +587,13 @@ class Call {
     refer.on(EventReferFailed(), (EventReferFailed data) {});
   }
 
+  /// Enable 183 Session Progress response (instead of 180 Ringing)
+  /// Call this during incoming call initiation to send 183 with optional early media
+  void sendSessionProgress([MediaStream? earlyMediaStream]) {
+    assert(_session != null, 'ERROR(sendSessionProgress): rtc session is invalid!');
+    _session.enableSessionProgress(earlyMediaStream);
+  }
+
   void hangup([Map<String, dynamic>? options]) {
     assert(_session != null, 'ERROR(hangup): rtc session is invalid!');
     if (peerConnection != null) {
