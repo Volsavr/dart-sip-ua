@@ -629,7 +629,7 @@ class Call {
 
   /// Enable 183 Session Progress response (instead of 180 Ringing).
   ///
-  /// The 183 carries a `recvonly` SDP answer with no local track, so ICE and
+  /// The 183 carries an `inactive` SDP answer with no local track, so ICE and
   /// DTLS complete during ringing without any media flowing in either
   /// direction before the call is accepted.
   ///
