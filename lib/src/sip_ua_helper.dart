@@ -38,6 +38,45 @@ class SIPUAHelper extends EventManager {
   Settings _settings = Settings();
   UaSettings? _uaSettings;
   final Map<String?, Call> _calls = <String?, Call>{};
+  Future<void> Function(Call call)? _provisionalResponseResolver;
+
+  /// Optional async hook invoked on an incoming call after the
+  /// CALL_INITIATION state is delivered but *before* the provisional
+  /// (180/183) reply is sent.
+  ///
+  /// Use it to asynchronously decide the provisional response and prepare
+  /// early media via [Call.sendSessionProgress]. Without this hook a
+  /// `sendSessionProgress()` call made from an async listener always loses the
+  /// race against the automatic 180 Ringing.
+  ///
+  /// Keep the callback fast - the caller is waiting for a provisional response.
+  set provisionalResponseResolver(
+      Future<void> Function(Call call)? resolver) {
+    _provisionalResponseResolver = resolver;
+    _applyProvisionalResponseResolver();
+  }
+
+  void _applyProvisionalResponseResolver() {
+    final UA? ua = _ua;
+    if (ua == null) {
+      return;
+    }
+    final Future<void> Function(Call call)? resolver =
+        _provisionalResponseResolver;
+    if (resolver == null) {
+      ua.provisionalResponseResolver = null;
+      return;
+    }
+    ua.provisionalResponseResolver = (RTCSession session) async {
+      final Call? call = _calls[session.id];
+      if (call == null) {
+        logger.w('provisionalResponseResolver: no Call for session '
+            '${session.id}');
+        return;
+      }
+      await resolver(call);
+    };
+  }
 
   RegistrationState _registerState =
       RegistrationState(state: RegistrationStateEnum.NONE);
@@ -200,6 +239,7 @@ class SIPUAHelper extends EventManager {
 
     try {
       _ua = UA(_settings);
+      _applyProvisionalResponseResolver();
       _ua!.on(EventSocketConnecting(), (EventSocketConnecting event) {
         logger.d('connecting => $event');
         _notifyTransportStateListeners(
@@ -587,11 +627,19 @@ class Call {
     refer.on(EventReferFailed(), (EventReferFailed data) {});
   }
 
-  /// Enable 183 Session Progress response (instead of 180 Ringing)
-  /// Call this during incoming call initiation to send 183 with optional early media
-  void sendSessionProgress([MediaStream? earlyMediaStream]) {
-    assert(_session != null, 'ERROR(sendSessionProgress): rtc session is invalid!');
-    _session.enableSessionProgress(earlyMediaStream);
+  /// Enable 183 Session Progress response (instead of 180 Ringing).
+  ///
+  /// The 183 carries a `recvonly` SDP answer with no local track, so ICE and
+  /// DTLS complete during ringing without any media flowing in either
+  /// direction before the call is accepted.
+  ///
+  /// Must be called from [SIPUAHelper.provisionalResponseResolver]; calling it
+  /// from a regular async call-state listener is too late, because 180 Ringing
+  /// has already been sent by then.
+  void sendSessionProgress([Map<String, dynamic>? pcConfig]) {
+    assert(
+        _session != null, 'ERROR(sendSessionProgress): rtc session is invalid!');
+    _session.enableSessionProgress(pcConfig);
   }
 
   void hangup([Map<String, dynamic>? options]) {

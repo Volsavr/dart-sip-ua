@@ -121,6 +121,15 @@ class UA extends EventManager {
   Timer? _closeTimer;
   late Registrator _registrator;
 
+  /// Optional async hook invoked on an incoming INVITE after 'newRTCSession'
+  /// but *before* the provisional (180/183) reply is sent.
+  ///
+  /// Lets the application asynchronously decide the provisional response and
+  /// prepare early media (see [RTCSession.enableSessionProgress]) while the
+  /// reply is held back. Keep it fast: the caller is waiting for a provisional
+  /// response, and the INVITE retransmission timer is still running.
+  Future<void> Function(RTCSession session)? provisionalResponseResolver;
+
   UAStatus get status => _status;
 
   Contact? get contact => _contact;
