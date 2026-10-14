@@ -629,17 +629,27 @@ class Call {
 
   /// Enable 183 Session Progress response (instead of 180 Ringing).
   ///
-  /// The 183 carries an `inactive` SDP answer with no local track, so ICE and
-  /// DTLS complete during ringing without any media flowing in either
-  /// direction before the call is accepted.
+  /// The 183 carries a full `sendrecv` SDP answer with [earlyMediaStream]
+  /// attached, so ICE, DTLS and the audio engine are all warm before the user
+  /// accepts. Both directions are muted while ringing: our microphone
+  /// transmits silence and the inbound track is disabled, so neither party is
+  /// audible to the other until the call is answered.
+  ///
+  /// Pass [earlyMediaStream] as the same stream the answer path would use.
+  /// Omitting it falls back to a transport-only pre-warm with no local track,
+  /// which leaves the audio engine cold.
   ///
   /// Must be called from [SIPUAHelper.provisionalResponseResolver]; calling it
   /// from a regular async call-state listener is too late, because 180 Ringing
   /// has already been sent by then.
-  void sendSessionProgress([Map<String, dynamic>? pcConfig]) {
+  void sendSessionProgress(
+      [Map<String, dynamic>? pcConfig,
+      MediaStream? earlyMediaStream,
+      bool muteEarlyMedia = true]) {
     assert(
         _session != null, 'ERROR(sendSessionProgress): rtc session is invalid!');
-    _session.enableSessionProgress(pcConfig);
+    _session.enableSessionProgress(
+        pcConfig, earlyMediaStream, muteEarlyMedia);
   }
 
   void hangup([Map<String, dynamic>? options]) {
