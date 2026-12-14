@@ -174,6 +174,16 @@ class RTCSession extends EventManager implements Owner {
   /// through and build a second connection.
   Completer<void>? _earlyMediaReady;
 
+  /// Whether a 183 carrying an SDP answer has been sent for this session.
+  ///
+  /// Once it has, the caller is sending RTP to the transport that SDP
+  /// describes, so the call must be answered on *that* connection. Building a
+  /// fresh one would advertise a different ICE ufrag/pwd and DTLS fingerprint
+  /// in the 200 OK, and the inbound media would keep arriving at the abandoned
+  /// transport - the `0.0 kbps` / `inboundStalled` failure this pre-warm path
+  /// exists to avoid.
+  bool _earlyMediaSdpSent = false;
+
   // 183 Session Progress support (answer with 183 instead of 180)
   bool _useSessionProgress = false;
   Map<String, dynamic>? _earlyMediaPcConfig;
@@ -829,13 +839,18 @@ class RTCSession extends EventManager implements Owner {
       ];
 
       request.reply(183, null, extraHeaders, sdp);
+      _earlyMediaSdpSent = true;
       logger.i('183 Session Progress sent with early media SDP '
           '(both directions muted until accept)');
     } catch (e) {
       logger.e('Failed to send 183 with SDP: $e');
       // Drop the half-configured connection so answer() takes the normal path
       // instead of promoting an unusable one. This clears _isPreGathering.
-      _cleanupPreGathering();
+      //
+      // Awaited: this method is awaited from init_incoming, so letting the
+      // teardown race the reply below buys nothing and leaves the close/dispose
+      // unordered against it.
+      await _cleanupPreGathering();
       // Fallback: send 183 without SDP.
       request.reply(183, null, <dynamic>['Contact: $_contact']);
     } finally {
@@ -1147,6 +1162,7 @@ class RTCSession extends EventManager implements Owner {
     _preGatheredAnswerSdp = null;
     _isPreGathering = false;
     _earlyMediaReady = null;
+    _earlyMediaSdpSent = false;
     _earlyMediaTransportReadyFired = false;
     _earlyMediaTracksAttached = false;
 
@@ -1510,19 +1526,64 @@ class RTCSession extends EventManager implements Owner {
       // Wait for it rather than falling through and building a second one.
       final Completer<void>? ready = _earlyMediaReady;
       if (ready != null && !ready.isCompleted) {
+        // Budget strictly larger than the producer's worst case.
+        //
+        // _send183SessionProgress can itself wait `timeout * 2` on
+        // _preGatherCompleter and then another `timeout * 2` on gathering, with
+        // setRemoteDescription / createAnswer / setLocalDescription in between.
+        // An equal budget here expires while that is still progressing
+        // normally, so the waiter gets both of the producer's waits plus a
+        // margin for the SDP work.
         final int timeout = ua.configuration.ice_gathering_timeout;
-        logger.i('[183] answer() waiting for the early media negotiation');
+        final int budget = timeout > 0 ? timeout * 5 : 2500;
+        logger.i('[183] answer() waiting for the early media negotiation '
+            '(up to ${budget}ms)');
         await ready.future.timeout(
-          Duration(milliseconds: timeout > 0 ? timeout * 2 : 1000),
+          Duration(milliseconds: budget),
           onTimeout: () => logger.w(
-              '[183] Early media negotiation did not finish in time; '
-              'answering with whatever state it reached'),
+              '[183] Early media negotiation did not finish in ${budget}ms'),
         );
       }
     }
 
-    // Re-checked: the 183 may have failed while we waited, in which case
-    // _cleanupPreGathering() cleared the slot and the normal path is correct.
+    // Re-checked for two reasons: the 183 may have failed while we waited, in
+    // which case _cleanupPreGathering() cleared the slot; or the wait above
+    // timed out, in which case the connection may not be usable yet.
+    if (_preGatherConnection != null && _isPreGathering) {
+      // Deliberately NOT falling back to a fresh connection here.
+      //
+      // Once the 183 carried an SDP answer the caller is sending RTP to that
+      // transport, so _createRTCConnection() would advertise a different
+      // ufrag/pwd and fingerprint in the 200 OK and the media would keep
+      // arriving at the abandoned one - silent audio until the RTP timeout.
+      // Sticking to the early-media connection is the whole point of the
+      // pre-warm, so a connection that is genuinely unusable fails the accept
+      // loudly instead of connecting a call with no audio.
+      final RTCSessionDescription? local =
+          await _preGatherConnection!.getLocalDescription();
+
+      if (local == null) {
+        if (_earlyMediaSdpSent) {
+          // Cannot happen with the current ordering - the 183 is sent after the
+          // local description exists - but if it ever does, a silent call is
+          // the worse outcome.
+          logger.e('[183] Early media connection has no local description '
+              'after a 183 with SDP was sent; failing the accept rather than '
+              'answering on a transport the caller is not sending to');
+          await _cleanupPreGathering();
+          request.reply(500);
+          throw Exceptions.InvalidStateError(
+              'early media connection unusable after 183');
+        }
+
+        // No 183 with SDP went out, so nothing is pointed at this transport
+        // yet and a fresh connection is safe.
+        logger.w('[183] Early media negotiation incomplete and no SDP was '
+            'sent; taking the normal answer flow');
+        await _cleanupPreGathering();
+      }
+    }
+
     if (_preGatherConnection != null && _isPreGathering) {
       await _answerWithPreGatheredConnection(
         request: request,
