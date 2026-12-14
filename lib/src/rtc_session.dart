@@ -164,6 +164,16 @@ class RTCSession extends EventManager implements Owner {
   Timer? _preGatherTimeout;
   RTCSessionDescription? _preGatheredAnswerSdp;
 
+  /// Completes when [_send183SessionProgress] has finished negotiating the
+  /// early-media connection, i.e. the remote description is set, the answer is
+  /// local and any microphone tracks are attached.
+  ///
+  /// [_isPreGathering] is set as soon as the connection exists so the answer()
+  /// fast path claims it, but the connection is not usable until this
+  /// completes - a user who accepts inside that window must wait, not fall
+  /// through and build a second connection.
+  Completer<void>? _earlyMediaReady;
+
   // 183 Session Progress support (answer with 183 instead of 180)
   bool _useSessionProgress = false;
   Map<String, dynamic>? _earlyMediaPcConfig;
@@ -606,6 +616,23 @@ class RTCSession extends EventManager implements Owner {
   Future<void> _send183SessionProgress(IncomingRequest request) async {
     logger.d('Sending 183 Session Progress (muted early media pre-warm)');
 
+    // Claim the answer() fast path before any awaits below.
+    //
+    // The flag used to be set at the very end of this method, after
+    // setRemoteDescription / createAnswer / setLocalDescription and the ICE
+    // wait. A user who accepted inside that window (measured: accept at
+    // 16:08:02.889, flag set at 16:08:03.158) found `_isPreGathering == false`,
+    // fell through to the normal answer flow and built a *second* peer
+    // connection. The pre-warm one was then orphaned - still gathering, never
+    // promoted, never closed - and 15 s later its ICE went `checking => failed`
+    // and killed the call with `408 RTP Timeout / ICE Connection Failed`, while
+    // inbound audio was 0.0 kbps for the whole call because the media had been
+    // negotiated against the abandoned connection.
+    //
+    // Claiming early makes answer() wait on [_earlyMediaReady] instead.
+    final Completer<void> earlyMediaReady = Completer<void>();
+    _earlyMediaReady = earlyMediaReady;
+
     try {
       // Reuse the pre-gathered connection when ICE pre-gathering already
       // created one, otherwise create it here and hand it to the same slot.
@@ -634,6 +661,10 @@ class RTCSession extends EventManager implements Owner {
             _earlyMediaPcConfig ?? <String, dynamic>{'iceServers': <dynamic>[]},
             <String, dynamic>{});
       }
+
+      // The slot is now populated, so publish it to the fast path. Readiness is
+      // carried by [_earlyMediaReady], completed at the end of this method.
+      _isPreGathering = true;
 
       // Collect candidates so we can tell when gathering has produced something
       // usable. Pre-gathering installs its own handler and may already have
@@ -772,9 +803,13 @@ class RTCSession extends EventManager implements Owner {
           await _preGatherConnection!.getLocalDescription();
       final RTCSessionDescription finalAnswer = localDescription ?? answer;
 
-      // Mark the connection as reusable by the answer() fast path.
-      _isPreGathering = true;
+      // Negotiation is done: the remote description is set, the answer is
+      // local and any microphone tracks are attached. _isPreGathering was set
+      // above, when the connection was created; this releases answer().
       _preGatheredAnswerSdp = finalAnswer;
+      if (!earlyMediaReady.isCompleted) {
+        earlyMediaReady.complete();
+      }
 
       // Send the negotiated SDP as-is. With the microphone attached above this
       // is a genuine sendrecv answer, so the media session is fully
@@ -799,10 +834,19 @@ class RTCSession extends EventManager implements Owner {
     } catch (e) {
       logger.e('Failed to send 183 with SDP: $e');
       // Drop the half-configured connection so answer() takes the normal path
-      // instead of promoting an unusable one.
+      // instead of promoting an unusable one. This clears _isPreGathering.
       _cleanupPreGathering();
       // Fallback: send 183 without SDP.
       request.reply(183, null, <dynamic>['Contact: $_contact']);
+    } finally {
+      // Always release answer(): a waiter blocked on this must be let through
+      // on failure too, or an accept during a failing 183 would hang until the
+      // timeout instead of falling back to the normal flow. The cleanup above
+      // has already cleared _isPreGathering, so the waiter re-checks and takes
+      // the normal path.
+      if (!earlyMediaReady.isCompleted) {
+        earlyMediaReady.complete();
+      }
     }
   }
 
@@ -1102,6 +1146,7 @@ class RTCSession extends EventManager implements Owner {
     _preGatheredCandidates = <RTCIceCandidate>[];
     _preGatheredAnswerSdp = null;
     _isPreGathering = false;
+    _earlyMediaReady = null;
     _earlyMediaTransportReadyFired = false;
     _earlyMediaTracksAttached = false;
 
@@ -1459,6 +1504,25 @@ class RTCSession extends EventManager implements Owner {
     }
 
     // Check if we have pre-setup connection (fast path for incoming calls)
+    if (_preGatherConnection != null && _isPreGathering) {
+      // The 183 claims this slot as soon as its connection exists, so the
+      // connection may still be mid-negotiation when the user accepts quickly.
+      // Wait for it rather than falling through and building a second one.
+      final Completer<void>? ready = _earlyMediaReady;
+      if (ready != null && !ready.isCompleted) {
+        final int timeout = ua.configuration.ice_gathering_timeout;
+        logger.i('[183] answer() waiting for the early media negotiation');
+        await ready.future.timeout(
+          Duration(milliseconds: timeout > 0 ? timeout * 2 : 1000),
+          onTimeout: () => logger.w(
+              '[183] Early media negotiation did not finish in time; '
+              'answering with whatever state it reached'),
+        );
+      }
+    }
+
+    // Re-checked: the 183 may have failed while we waited, in which case
+    // _cleanupPreGathering() cleared the slot and the normal path is correct.
     if (_preGatherConnection != null && _isPreGathering) {
       await _answerWithPreGatheredConnection(
         request: request,
