@@ -1104,7 +1104,16 @@ class RTCSession extends EventManager implements Owner {
     _isPreGathering = false;
     _earlyMediaTransportReadyFired = false;
     _earlyMediaTracksAttached = false;
-    _earlyRemoteStream = null;
+
+    // Deliberately NOT clearing _earlyRemoteStream here.
+    //
+    // This runs on the answer path too, as part of promoting the pre-warmed
+    // connection, and it ran *before* _unmuteEarlyMedia() - which then saw a
+    // null reference, returned early, and left the inbound track muted for the
+    // whole call. The stream object survives promotion and is still the one
+    // that was muted during ringing, so the reference must survive with it.
+    //
+    // It is cleared when the call ends, in _close().
   }
 
   /**
@@ -1135,14 +1144,21 @@ class RTCSession extends EventManager implements Owner {
     // PHAP-331: Setup connection event handlers (same as _createRTCConnection)
     _setupConnectionEventHandlers(sdpSemantics);
 
-    // The 183 pre-warm already attached the microphone and negotiated
-    // sendrecv, so there is nothing to open or add here: reuse those tracks and
-    // just unmute them. Reopening getUserMedia would cost the ~1 s of audio
-    // engine startup the pre-warm exists to remove, and adding the tracks again
-    // would duplicate the senders.
-    if (_earlyMediaTracksAttached) {
-      _unmuteEarlyMedia();
+    // Unmute first, unconditionally.
+    //
+    // The 183's onTrack handler mutes the remote track whether or not a local
+    // track was attached, so gating this on _earlyMediaTracksAttached left the
+    // transport-only path (attachEarlyMediaStream off) with a permanently muted
+    // inbound stream: the call connects and nothing is heard.
+    // _unmuteEarlyMedia() is a no-op when there is nothing to unmute.
+    _unmuteEarlyMedia();
 
+    // When the 183 attached the microphone there is nothing to open or add
+    // here: those tracks are already on the connection and now unmuted.
+    // Reopening getUserMedia would cost the ~1 s of audio engine startup the
+    // pre-warm exists to remove, and adding the tracks again would duplicate
+    // the senders.
+    if (_earlyMediaTracksAttached) {
       logger.i('[TIMING] Reusing muted early media tracks: '
           '${DateTime.now().difference(answerStartTime).inMilliseconds}ms from '
           'answer() start');
@@ -1461,6 +1477,13 @@ class RTCSession extends EventManager implements Owner {
     // 1. Pre-gathering was not attempted (outgoing call)
     // 2. Pre-gathering failed (error during setup)
     // 3. Pre-gathering was cleaned up (call rejected then re-attempted)
+
+    // Cases 2 and 3 can follow a 183 that already muted an early media stream.
+    // The connection those tracks belonged to is gone, but the stream objects
+    // are the app's, so leaving them disabled would silence a call answered on
+    // this path too. No-op when there is nothing to unmute.
+    _unmuteEarlyMedia();
+
     if (_direction == Direction.incoming) {
       logger.i('Using normal answer flow (pre-gathering not available or failed)');
     } else {
@@ -1514,10 +1537,14 @@ class RTCSession extends EventManager implements Owner {
     if (stream != null) {
       switch (sdpSemantics) {
         case 'unified-plan':
-          stream.getTracks().forEach((MediaStreamTrack track) async {
-            RTCRtpSender sender = await _connection!.addTrack(track, stream!);
+          // Must be awaited, for the same reason as the offer path: forEach
+          // cannot await an async callback, so createAnswer() below would run
+          // before addTrack resolves and the answer would describe no sender -
+          // leaving the transceiver at recvonly and the call one-way.
+          for (MediaStreamTrack track in stream.getTracks()) {
+            RTCRtpSender sender = await _connection!.addTrack(track, stream);
             _senders.add(sender);
-          });
+          }
           break;
         case 'plan-b':
           _connection!.addStream(stream);
@@ -2446,6 +2473,13 @@ class RTCSession extends EventManager implements Owner {
     // STUN binding requests over ~22 s after the app logged "call cleanup
     // completed".
     await _cleanupPreGathering();
+
+    // Drop the early media references here rather than in
+    // _cleanupPreGathering(), which also runs mid-call when the pre-warmed
+    // connection is promoted - clearing them there left the inbound track
+    // muted because _unmuteEarlyMedia() had nothing to act on.
+    _earlyRemoteStream = null;
+    _earlyMediaStream = null;
 
     // Terminate RTC.
     if (_connection != null) {
@@ -3418,10 +3452,17 @@ class RTCSession extends EventManager implements Owner {
     if (stream != null) {
       switch (sdpSemantics) {
         case 'unified-plan':
-          stream.getTracks().forEach((MediaStreamTrack track) async {
-            RTCRtpSender sender = await _connection!.addTrack(track, stream!);
+          // Must be awaited: _createLocalDescription(offer) runs immediately
+          // after, and forEach cannot await an async callback - it returns
+          // before addTrack resolves. With no sender attached, createOffer with
+          // OfferToReceiveAudio latches the transceiver at recvonly, the INVITE
+          // advertises a direction we cannot send on, and no RTP is ever sent
+          // (PHAP: Windows outgoing calls, 2026-12-14). Same reasoning as the
+          // awaited loop on the pre-gathered answer path.
+          for (MediaStreamTrack track in stream.getTracks()) {
+            RTCRtpSender sender = await _connection!.addTrack(track, stream);
             _senders.add(sender);
-          });
+          }
           break;
         case 'plan-b':
           _connection!.addStream(stream);
