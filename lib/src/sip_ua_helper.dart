@@ -691,15 +691,45 @@ class Call {
     _session.answer(options);
   }
 
-  void refer(String target) {
+  /// Transfers this call to [target] (a blind/unattended transfer).
+  ///
+  /// A REFER can fail at two separate stages, and both used to be swallowed
+  /// here, so a rejected transfer looked exactly like a working one
+  /// (PHAP-619):
+  ///
+  ///  * the REFER itself is rejected - [EventReferRequestFailed], e.g. a 403
+  ///    or 603 from the server;
+  ///  * the REFER is accepted but the transfer attempt then fails, reported
+  ///    in a NOTIFY - [EventReferFailed].
+  ///
+  /// [onFailed] is called for either, with the status line where there is one
+  /// and otherwise the cause constant. [onAccepted] fires once the transfer is
+  /// confirmed, just before this session is terminated.
+  ///
+  /// The returned subscriber is the same one the events are emitted on, for
+  /// callers that need the other states (trying, progress). It is nullable so
+  /// that a mock of this class keeps working without stubbing a return value.
+  ReferSubscriber? refer(String target,
+      {void Function(String reason)? onFailed,
+      void Function()? onAccepted,
+      void Function(String? statusLine)? onProgress}) {
     assert(_session != null, 'ERROR(refer): rtc session is invalid!');
     ReferSubscriber refer = _session.refer(target)!;
     refer.on(EventReferTrying(), (EventReferTrying data) {});
-    refer.on(EventReferProgress(), (EventReferProgress data) {});
+    refer.on(EventReferProgress(), (EventReferProgress data) {
+      onProgress?.call(data.status_line);
+    });
     refer.on(EventReferAccepted(), (EventReferAccepted data) {
+      onAccepted?.call();
       _session.terminate();
     });
-    refer.on(EventReferFailed(), (EventReferFailed data) {});
+    refer.on(EventReferFailed(), (EventReferFailed data) {
+      onFailed?.call(data.status_line ?? 'transfer failed');
+    });
+    refer.on(EventReferRequestFailed(), (EventReferRequestFailed data) {
+      onFailed?.call(data.cause ?? 'REFER rejected');
+    });
+    return refer;
   }
 
   /// Enable 183 Session Progress response (instead of 180 Ringing).
