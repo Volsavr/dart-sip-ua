@@ -3,6 +3,8 @@ import 'test_config.dart' as Config;
 import 'test_digest_authentication.dart' as DigestAuthentication;
 import 'test_normalize_target.dart' as NormalizeTarget;
 import 'test_parser.dart' as Parser;
+import 'test_refer_request_failed.dart' as ReferRequestFailed;
+import 'test_reply_reason_phrase.dart' as ReplyReasonPhrase;
 import 'test_websocket.dart' as Websocket;
 import 'test_websocket_ping.dart' as WebsocketPing;
 
@@ -23,6 +25,12 @@ void main() {
     func();
   }
   for (Function func in WebsocketPing.testFunctions) {
+    func();
+  }
+  for (Function func in ReplyReasonPhrase.testFunctions) {
+    func();
+  }
+  for (Function func in ReferRequestFailed.testFunctions) {
     func();
   }
   //for (Function _func in Websocket.testFunctions) {

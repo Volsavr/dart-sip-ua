@@ -116,7 +116,7 @@ class ReferSubscriber extends EventManager {
     emit(EventReferRequestSucceeded(response: response));
   }
 
-  void _requestFailed(IncomingMessage? response, dynamic cause) {
+  void _requestFailed(IncomingMessage? response, String cause) {
     logger.d('REFER failed');
 
     logger.d('emit "requestFailed"');

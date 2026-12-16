@@ -2360,7 +2360,33 @@ class RTCSession extends EventManager implements Owner {
   /**
    * In dialog Request Reception
    */
+  /// Dispatches an in-dialog request.
+  ///
+  /// Nothing in the chain that reaches here - UA.receiveRequest,
+  /// Dialog.receiveRequest - returns a future, so a throw below would escape
+  /// to PlatformDispatcher.onError: the request is silently dropped, no SIP
+  /// response is sent, and the peer retransmits until its transaction times
+  /// out. Worse, a throw part-way through aborts the rest of the branch - a
+  /// BYE that throws before _ended() leaves the call up app-side while the
+  /// remote party has hung up (PHAP-683). So failures are contained here and
+  /// answered with a 500 instead.
   void _receiveRequest(IncomingRequest request) async {
+    try {
+      await _receiveRequestInternal(request);
+    } catch (error, stackTrace) {
+      logger.e('receiveRequest() failed for ${request.method}: $error',
+          stackTrace: stackTrace);
+      try {
+        // A no-op if the branch already answered: the server transaction is
+        // COMPLETED by then and absorbs a second final response.
+        request.reply(500);
+      } catch (replyError) {
+        logger.e('receiveRequest() could not reply 500: $replyError');
+      }
+    }
+  }
+
+  Future<void> _receiveRequestInternal(IncomingRequest request) async {
     logger.d('receiveRequest()');
 
     if (request.method == SipMethod.CANCEL) {

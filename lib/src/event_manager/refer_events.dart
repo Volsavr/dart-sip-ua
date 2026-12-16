@@ -32,5 +32,12 @@ class EventReferRequestSucceeded extends EventType {
 class EventReferRequestFailed extends EventType {
   EventReferRequestFailed({this.response, this.cause});
   dynamic response;
-  ErrorCause? cause;
+
+  /// A DartSIP_C.CausesType constant, e.g. 'Rejected'.
+  ///
+  /// Declared ErrorCause? before, while every emitter passes one of those
+  /// String constants through a dynamic parameter - so each REFER failure
+  /// threw 'type String is not a subtype of type ErrorCause?' instead of
+  /// reporting the failure (PHAP-619).
+  String? cause;
 }
