@@ -16,6 +16,7 @@ import 'logger.dart';
 import 'message.dart';
 import 'options.dart';
 import 'parser.dart' as Parser;
+import 'publish.dart';
 import 'registrator.dart';
 import 'rtc_session.dart';
 import 'sanity_check.dart';
@@ -218,6 +219,39 @@ class UA extends EventManager {
 
     return Subscriber(this, target, eventName, accept, expires, contentType,
         allowEvents, requestParams, extraHeaders);
+  }
+
+  /**
+   * Create a PUBLISH request (RFC 3903).
+   *
+   * Publishes presence/status information to the SIP server using PIDF
+   * (Presence Information Data Format, RFC 3863).
+   *
+   * Returns a [Publish] instance that emits [EventSucceeded] or
+   * [EventCallFailed] events.
+   */
+  Publish publish(
+    String target,
+    String body, {
+    int expires = 3600,
+    String contentType = 'application/pidf+xml',
+    String? sipIfMatch,
+    Map<String, dynamic>? params,
+    Map<String, dynamic>? options,
+  }) {
+    logger.d('publish()');
+
+    final Publish publisher = Publish(this);
+    publisher.send(
+      target,
+      body,
+      expires: expires,
+      contentType: contentType,
+      sipIfMatch: sipIfMatch,
+      params: params,
+      options: options,
+    );
+    return publisher;
   }
 
   /**
@@ -755,6 +789,23 @@ class UA extends EventManager {
         } else {
           logger.d('received NOTIFY request for a non existent subscription');
           request.reply(481, 'Subscription does not exist');
+        }
+      }
+
+      /* A CANCEL only gets here once checkTransaction() has matched it to an
+       * INVITE still in progress and answered it 200 (statelessly: CANCEL has
+       * no server transaction). Its To tag can name no dialog of ours, e.g. a
+       * tag from a provisional response sent before this UA restarted. Apply
+       * it to that INVITE's session, as for a CANCEL without a To tag; it
+       * must not get a second response.
+       */
+      else if (method == SipMethod.CANCEL) {
+        session =
+            _findSession(request.call_id!, request.from_tag, request.to_tag);
+        if (session != null) {
+          session.receiveRequest(request);
+        } else {
+          logger.d('received CANCEL request for a non existent session');
         }
       }
 
