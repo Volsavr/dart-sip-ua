@@ -2377,8 +2377,13 @@ class RTCSession extends EventManager implements Owner {
       logger.e('receiveRequest() failed for ${request.method}: $error',
           stackTrace: stackTrace);
       try {
-        // A no-op if the branch already answered: the server transaction is
-        // COMPLETED by then and absorbs a second final response.
+        // Inert if the branch already answered. Both server transactions only
+        // send a final response from PROCEEDING: after a 2xx an INVITE
+        // transaction is ACCEPTED and after an error COMPLETED, and a
+        // non-INVITE one is COMPLETED - every other state falls through to
+        // 'default: break'. The reply is also guarded because reply() force
+        // unwraps server_transaction, which is null on a request that never
+        // had one; failing to answer is still better than dropping the error.
         request.reply(500);
       } catch (replyError) {
         logger.e('receiveRequest() could not reply 500: $replyError');
