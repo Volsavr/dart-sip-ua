@@ -32,6 +32,9 @@ class SIPUAWebSocketImpl {
   bool _blockOverlap = false;
   Timer? _connectTimer;
 
+  /// Error from the current socket's onError, so onDone can report a cause.
+  Object? _lastError;
+
   void connect(
       {Iterable<String>? protocols,
       required WebSocketSettings webSocketSettings}) async {
@@ -39,6 +42,7 @@ class SIPUAWebSocketImpl {
     logger.i('connect $_url, ${webSocketSettings.extraHeaders}, $protocols');
     int attempt = ++_attempt;
     _connecting = true;
+    _lastError = null;
     _blockOverlap = webSocketSettings.connectTimeout != null;
     _connectTimer?.cancel();
     Duration? timeout = webSocketSettings.connectTimeout;
@@ -85,14 +89,27 @@ class SIPUAWebSocketImpl {
           return;
         }
         onMessage?.call(data);
-      },onError: (Object error) {
-        logger.i('websocket error detected: $error');
+      }, onError: (Object error) {
+        if (attempt != _attempt) {
+          return;
+        }
+        // Only place the cause is visible: an errored socket usually reports a
+        // null closeCode, so the onDone below cannot tell a transport failure
+        // from a graceful close. Kept at error level, and remembered so the
+        // close can carry a reason. cancelOnError is deliberately NOT set -
+        // without it onDone still follows, which is what drives reconnect.
+        _lastError = error;
+        logger.e('websocket error detected: $error');
       }, onDone: () {
         if (attempt != _attempt) {
           return;
         }
-        logger.i('websocket closed');
-        onClose?.call(_socket?.closeCode, _socket?.closeReason);
+        final Object? error = _lastError;
+        _lastError = null;
+        logger.i('websocket closed'
+            '${error != null ? ' after error: $error' : ''}');
+        onClose?.call(_socket?.closeCode,
+            _socket?.closeReason ?? (error != null ? '$error' : null));
       });
     } catch (e) {
       if (attempt != _attempt) {
@@ -111,7 +128,16 @@ class SIPUAWebSocketImpl {
       await Future<void>.delayed(Duration(milliseconds: messageDelay));
       return event;
     }).listen((dynamic event) async {
-      _socket!.add(event);
+      // Re-checked here, not just in send(): the queue waits messageDelay ms
+      // before this runs, and close() nulls _socket, so an event enqueued just
+      // before a disconnect arrives after the socket is gone. Force unwrapping
+      // would throw into this unguarded listener and escape to the zone.
+      final WebSocket? socket = _socket;
+      if (socket == null) {
+        logger.d('send skipped, socket closed: \n\n$event');
+        return;
+      }
+      socket.add(event);
       logger.d('send: \n\n$event');
     });
   }
@@ -126,6 +152,7 @@ class SIPUAWebSocketImpl {
     _attempt++;
     _connecting = false;
     _blockOverlap = false;
+    _lastError = null;
     _connectTimer?.cancel();
     _connectTimer = null;
     WebSocket? socket = _socket;

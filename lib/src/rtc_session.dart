@@ -2376,14 +2376,21 @@ class RTCSession extends EventManager implements Owner {
     } catch (error, stackTrace) {
       logger.e('receiveRequest() failed for ${request.method}: $error',
           stackTrace: stackTrace);
+      // An ACK is never answered in SIP and gets no server transaction
+      // (ua.dart skips one for ACK and CANCEL), so there is nothing to reply
+      // on. It is also the one branch here that really awaits
+      // (setRemoteDescription), i.e. the likeliest to land in this catch -
+      // replying would only log a misleading failure.
+      if (request.method == SipMethod.ACK) {
+        return;
+      }
       try {
         // Inert if the branch already answered. Both server transactions only
         // send a final response from PROCEEDING: after a 2xx an INVITE
         // transaction is ACCEPTED and after an error COMPLETED, and a
         // non-INVITE one is COMPLETED - every other state falls through to
-        // 'default: break'. The reply is also guarded because reply() force
-        // unwraps server_transaction, which is null on a request that never
-        // had one; failing to answer is still better than dropping the error.
+        // 'default: break'. Still guarded, because reply() force unwraps
+        // server_transaction and a CANCEL has none either.
         request.reply(500);
       } catch (replyError) {
         logger.e('receiveRequest() could not reply 500: $replyError');

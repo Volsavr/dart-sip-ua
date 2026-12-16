@@ -714,7 +714,17 @@ class Call {
       void Function()? onAccepted,
       void Function(String? statusLine)? onProgress}) {
     assert(_session != null, 'ERROR(refer): rtc session is invalid!');
-    ReferSubscriber refer = _session.refer(target)!;
+    // Null whenever the session is neither confirmed nor waitingForAck, e.g. a
+    // transfer tapped while a hold re-INVITE is in flight. Reported through
+    // onFailed like any other failure - force unwrapping here would throw a
+    // bare TypeError out of refer() instead, which is the opaque failure
+    // PHAP-619 set out to remove.
+    ReferSubscriber? refer = _session.refer(target);
+    if (refer == null) {
+      logger.e('refer: session is not in a state that can send a REFER');
+      onFailed?.call('session not ready for transfer');
+      return null;
+    }
     refer.on(EventReferTrying(), (EventReferTrying data) {});
     refer.on(EventReferProgress(), (EventReferProgress data) {
       onProgress?.call(data.status_line);
