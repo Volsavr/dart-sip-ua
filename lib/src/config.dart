@@ -77,7 +77,7 @@ class Settings {
 // Configuration checks.
 class Checks {
   Map<String, Null Function(Settings src, Settings? dst)> mandatory =
-  <String, Null Function(Settings src, Settings? dst)>{
+      <String, Null Function(Settings src, Settings? dst)>{
     'sockets': (Settings src, Settings? dst) {
       List<SIPUASocketInterface>? sockets = src.sockets;
 
@@ -117,7 +117,7 @@ class Checks {
     }
   };
   Map<String, Null Function(Settings src, Settings? dst)> optional =
-  <String, Null Function(Settings src, Settings? dst)>{
+      <String, Null Function(Settings src, Settings? dst)>{
     'authorization_user': (Settings src, Settings? dst) {
       String? authorization_user = src.authorization_user;
       if (authorization_user == null) return;
